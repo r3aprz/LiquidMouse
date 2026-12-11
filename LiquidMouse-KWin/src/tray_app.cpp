@@ -25,6 +25,10 @@
 #include <QDBusMessage>
 #include <QDBusConnection>
 #include <QDBusReply>
+#include <QProcess>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <KSharedConfig>
 #include <KConfigGroup>
 #include <cmath>
@@ -121,6 +125,31 @@ public:
 
         // Notifica KWin di ricaricare le impostazioni
         notifyKWin();
+    }
+
+    static void setEffectLoadedTransient(bool loaded) {
+        const QString activeName = activeEffectName();
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.kde.KWin"),
+            QStringLiteral("/Effects"),
+            QStringLiteral("org.kde.kwin.Effects"),
+            loaded ? QStringLiteral("loadEffect") : QStringLiteral("unloadEffect")
+        );
+        msg << activeName;
+        QDBusConnection::sessionBus().send(msg);
+    }
+
+    static bool pauseOnScreenShare() {
+        auto config = KSharedConfig::openConfig(QStringLiteral("kwinrc"));
+        config->reparseConfiguration();
+        return config->group(QStringLiteral("Effect-LiquidMouse")).readEntry("PauseOnScreenShare", true);
+    }
+
+    static void setPauseOnScreenShare(bool enabled) {
+        auto config = KSharedConfig::openConfig(QStringLiteral("kwinrc"));
+        auto group = config->group(QStringLiteral("Effect-LiquidMouse"));
+        group.writeEntry("PauseOnScreenShare", enabled);
+        group.sync();
     }
 
     static void saveSettings(double scale, const LiquidBody::Tuning &tuning) {
@@ -436,11 +465,19 @@ public:
         m_enableCheck = new QCheckBox(QStringLiteral("Abilita LiquidMouse a livello globale"), mainGroup);
         m_enableCheck->setChecked(KWinController::isEffectLoaded());
         mgLayout->addWidget(m_enableCheck);
+
+        m_screenShareCheck = new QCheckBox(QStringLiteral("Ripristina cursore standard in condivisione schermo"), mainGroup);
+        m_screenShareCheck->setChecked(KWinController::pauseOnScreenShare());
+        mgLayout->addWidget(m_screenShareCheck);
         sideLayout->addWidget(mainGroup);
 
         connect(m_enableCheck, &QCheckBox::toggled, this, [this](bool checked) {
             KWinController::setEffectEnabled(checked);
             Q_EMIT effectStateChanged(checked);
+        });
+        connect(m_screenShareCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            KWinController::setPauseOnScreenShare(checked);
+            Q_EMIT pauseOnScreenShareChanged(checked);
         });
 
         // Aspetto & Bordo di Contrasto
@@ -634,7 +671,14 @@ public:
     }
 
     void refreshStatus() {
+        m_enableCheck->blockSignals(true);
         m_enableCheck->setChecked(KWinController::isEffectLoaded());
+        m_enableCheck->blockSignals(false);
+        if (m_screenShareCheck) {
+            m_screenShareCheck->blockSignals(true);
+            m_screenShareCheck->setChecked(KWinController::pauseOnScreenShare());
+            m_screenShareCheck->blockSignals(false);
+        }
         KWinController::loadSettings(m_scale, m_tuning);
         m_sizeSlider->blockSignals(true);
         m_sizeSlider->setValue(static_cast<int>(std::round(m_scale * 100.0)));
@@ -659,8 +703,17 @@ public:
         KWinController::saveSettings(m_scale, m_tuning);
     }
 
+    void setPauseOnScreenShareChecked(bool checked) {
+        if (m_screenShareCheck) {
+            m_screenShareCheck->blockSignals(true);
+            m_screenShareCheck->setChecked(checked);
+            m_screenShareCheck->blockSignals(false);
+        }
+    }
+
 Q_SIGNALS:
     void effectStateChanged(bool active);
+    void pauseOnScreenShareChanged(bool enabled);
 
 protected:
     void closeEvent(QCloseEvent *event) override {
@@ -688,6 +741,7 @@ private:
 
     CanvasWidget *m_canvas = nullptr;
     QCheckBox *m_enableCheck = nullptr;
+    QCheckBox *m_screenShareCheck = nullptr;
     QLabel *m_sizeLabel = nullptr;
     QSlider *m_sizeSlider = nullptr;
     QCheckBox *m_splashCheck = nullptr;
@@ -707,16 +761,52 @@ class LiquidMouseTrayApp : public QObject {
 public:
     LiquidMouseTrayApp() {
         m_dialog = new SettingsDialog();
+        m_userEnabled = KWinController::isEffectLoaded();
 
         createTrayIcon();
 
         // Collega eventi dello stato
         connect(m_dialog, &SettingsDialog::effectStateChanged, this, [this](bool active) {
+            m_userEnabled = active;
+            m_pausedForScreenShare = false;
             updateTrayStatus(active);
         });
+        connect(m_dialog, &SettingsDialog::pauseOnScreenShareChanged, this, [this](bool enabled) {
+            if (m_screenShareAction) {
+                m_screenShareAction->blockSignals(true);
+                m_screenShareAction->setChecked(enabled);
+                m_screenShareAction->blockSignals(false);
+            }
+            if (!enabled && m_pausedForScreenShare) {
+                m_pausedForScreenShare = false;
+                if (m_userEnabled) {
+                    KWinController::setEffectLoadedTransient(true);
+                    updateTrayStatus(true);
+                }
+            }
+        });
 
-        updateTrayStatus(KWinController::isEffectLoaded());
+        // Monitora PipeWire per rilevare automaticamente la condivisione schermo
+        m_pwProcess = new QProcess(this);
+        connect(m_pwProcess, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                this, &LiquidMouseTrayApp::onPwDumpFinished);
+        connect(&m_screenShareTimer, &QTimer::timeout, this, &LiquidMouseTrayApp::pollScreenShare);
+        m_screenShareTimer.setInterval(1500);
+        m_screenShareTimer.start();
+
+        updateTrayStatus(m_userEnabled);
         m_trayIcon->show();
+    }
+
+    ~LiquidMouseTrayApp() override {
+        m_screenShareTimer.stop();
+        if (m_pwProcess && m_pwProcess->state() != QProcess::NotRunning) {
+            m_pwProcess->kill();
+            m_pwProcess->waitForFinished(500);
+        }
+        if (m_pausedForScreenShare && m_userEnabled) {
+            KWinController::setEffectLoadedTransient(true);
+        }
     }
 
     void showSettings() {
@@ -743,8 +833,27 @@ private:
         // Toggle attivo / inattivo
         m_toggleAction = menu->addAction(QStringLiteral("Attiva Cursore Liquido"));
         m_toggleAction->setCheckable(true);
-        connect(m_toggleAction, &QAction::toggled, this, [](bool checked) {
+        connect(m_toggleAction, &QAction::toggled, this, [this](bool checked) {
+            m_userEnabled = checked;
+            m_pausedForScreenShare = false;
             KWinController::setEffectEnabled(checked);
+            updateTrayStatus(checked);
+        });
+
+        // Opzione condivisione schermo
+        m_screenShareAction = menu->addAction(QStringLiteral("Ripristina cursore in condivisione schermo"));
+        m_screenShareAction->setCheckable(true);
+        m_screenShareAction->setChecked(KWinController::pauseOnScreenShare());
+        connect(m_screenShareAction, &QAction::toggled, this, [this](bool checked) {
+            KWinController::setPauseOnScreenShare(checked);
+            m_dialog->setPauseOnScreenShareChecked(checked);
+            if (!checked && m_pausedForScreenShare) {
+                m_pausedForScreenShare = false;
+                if (m_userEnabled) {
+                    KWinController::setEffectLoadedTransient(true);
+                    updateTrayStatus(true);
+                }
+            }
         });
 
         menu->addSeparator();
@@ -838,15 +947,98 @@ private:
         });
     }
 
+    void pollScreenShare() {
+        if (!KWinController::pauseOnScreenShare()) {
+            return;
+        }
+        if (m_pwProcess->state() != QProcess::NotRunning) {
+            return;
+        }
+        m_pwProcess->start(QStringLiteral("pw-dump"), {});
+    }
+
+    void onPwDumpFinished(int exitCode, QProcess::ExitStatus exitStatus) {
+        if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+            return;
+        }
+        const QByteArray data = m_pwProcess->readAllStandardOutput();
+        const QJsonDocument doc = QJsonDocument::fromJson(data);
+        if (!doc.isArray()) {
+            return;
+        }
+
+        bool sharingNow = false;
+        const QJsonArray nodes = doc.array();
+        for (const QJsonValue &val : nodes) {
+            if (!val.isObject()) {
+                continue;
+            }
+            const QJsonObject obj = val.toObject();
+            if (obj.value(QStringLiteral("type")).toString() != QStringLiteral("PipeWire:Interface:Node")) {
+                continue;
+            }
+            const QJsonObject info = obj.value(QStringLiteral("info")).toObject();
+            if (info.value(QStringLiteral("state")).toString() != QStringLiteral("running")) {
+                continue;
+            }
+            const QJsonObject props = info.value(QStringLiteral("props")).toObject();
+            const QString nodeName = props.value(QStringLiteral("node.name")).toString();
+            const QString mediaClass = props.value(QStringLiteral("media.class")).toString();
+            const QString mediaRole = props.value(QStringLiteral("media.role")).toString();
+
+            if (nodeName.startsWith(QStringLiteral("kwin-screencast-")) ||
+                (mediaClass == QStringLiteral("Video/Source") && mediaRole == QStringLiteral("Screen"))) {
+                sharingNow = true;
+                break;
+            }
+        }
+
+        applyScreenShareState(sharingNow);
+    }
+
+    void applyScreenShareState(bool sharingNow) {
+        if (!KWinController::pauseOnScreenShare()) {
+            return;
+        }
+
+        if (sharingNow) {
+            if (!m_pausedForScreenShare && (m_userEnabled || KWinController::isEffectLoaded())) {
+                m_userEnabled = true;
+                m_pausedForScreenShare = true;
+                KWinController::setEffectLoadedTransient(false);
+                m_trayIcon->setToolTip(QStringLiteral("LiquidMouse: In pausa (condivisione schermo)"));
+            }
+        } else {
+            if (m_pausedForScreenShare) {
+                m_pausedForScreenShare = false;
+                if (m_userEnabled) {
+                    KWinController::setEffectLoadedTransient(true);
+                    updateTrayStatus(true);
+                }
+            }
+        }
+    }
+
     void updateTrayStatus(bool active) {
+        m_toggleAction->blockSignals(true);
         m_toggleAction->setChecked(active);
-        m_trayIcon->setToolTip(active ? QStringLiteral("LiquidMouse: Attivo") : QStringLiteral("LiquidMouse: Disattivato"));
+        m_toggleAction->blockSignals(false);
+        if (m_pausedForScreenShare) {
+            m_trayIcon->setToolTip(QStringLiteral("LiquidMouse: In pausa (condivisione schermo)"));
+        } else {
+            m_trayIcon->setToolTip(active ? QStringLiteral("LiquidMouse: Attivo") : QStringLiteral("LiquidMouse: Disattivato"));
+        }
     }
 
     QSystemTrayIcon *m_trayIcon = nullptr;
     SettingsDialog *m_dialog = nullptr;
     QAction *m_titleAction = nullptr;
     QAction *m_toggleAction = nullptr;
+    QAction *m_screenShareAction = nullptr;
+    QProcess *m_pwProcess = nullptr;
+    QTimer m_screenShareTimer;
+    bool m_userEnabled = true;
+    bool m_pausedForScreenShare = false;
 };
 
 // ---------------------------------------------------------------------------
